@@ -1,0 +1,33 @@
+services:
+  workshop:
+    build: .
+    image: ai-agent-evals-workshop:latest
+    working_dir: /app
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - .:/app
+    stdin_open: true
+    tty: true
+
+  jupyter:
+    build: .
+    image: ai-agent-evals-workshop:latest
+    working_dir: /app
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - .:/app
+    ports:
+      - "127.0.0.1:8888:8888"
+    command: >
+      jupyter lab
+      --ip=0.0.0.0
+      --port=8888
+      --no-browser
+      --allow-root
+      --ServerApp.token=''
+      --ServerApp.password=''
+      --ServerApp.default_url='/lab/tree/reports/evals_before_after_report.ipynb'

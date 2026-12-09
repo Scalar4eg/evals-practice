@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-agent-evals-workshop"
+version = "1.0.0"
+description = "Hands-on 80-minute workshop: Building Trust in AI Agents (Evals, Calibration, Pareto, Metamorphic Testing, Conseca)"
+requires-python = ">=3.11"
+dependencies = [
+    "openai>=1.65.0",
+    "pydantic>=2.10.0",
+    "pytest>=8.3.0",
+    "pandas>=2.2.0",
+    "rich>=13.9.0",
+    "python-dotenv>=1.0.1",
+    "jupyterlab>=4.3.0",
+    "matplotlib>=3.9.0",
+    "seaborn>=0.13.0",
+    "nbformat>=5.10.0",
+    "nbconvert>=7.16.0",
+]
+
+[project.optional-dependencies]
+bonus = [
+    "dspy>=2.6.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-ra"

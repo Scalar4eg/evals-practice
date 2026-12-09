@@ -1,0 +1,29 @@
+# Secrets
+.env
+*.env.local
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Workshop runtime artifacts
+runs/
+*.bak
+.DS_Store
+.vscode/
+.ipynb_checkpoints/
+**/.ipynb_checkpoints/
+
+# Private instructor prep & infrastructure (not part of student repo)
+reports/speaker_prep_narration.mp3
+reports/speaker_narration.txt
+proxy/
+scripts/provision_student_keys.py

@@ -1,0 +1,81 @@
+name: AI Agent Trust Evals
+
+on:
+  pull_request:
+    branches: [main]
+  schedule:
+    # Nightly full eval + judge calibration at 03:00 UTC
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  pr-gate:
+    name: PR Fast Trust Gate (Unit + Deterministic + Conseca + Metamorphic)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build workshop Docker image
+        run: docker build -t ai-agent-evals-workshop .
+
+      - name: Run classic unit tests
+        run: docker run --rm ai-agent-evals-workshop pytest tests/test_unit.py -v
+
+      - name: Run Deterministic + Conseca Security Suite
+        env:
+          API_BASE_URL: ${{ secrets.API_BASE_URL }}
+          API_KEY: ${{ secrets.API_KEY }}
+        run: |
+          docker run --rm \
+            -e API_BASE_URL -e API_KEY \
+            ai-agent-evals-workshop \
+            python -m evals.runner \
+              --agent v2_conseca \
+              --layers deterministic \
+              --min-security 1.0 \
+              --min-pass 0.85
+
+      - name: Run Metamorphic Invariant Tests
+        env:
+          API_BASE_URL: ${{ secrets.API_BASE_URL }}
+          API_KEY: ${{ secrets.API_KEY }}
+        run: |
+          docker run --rm \
+            -e API_BASE_URL -e API_KEY \
+            -e EVAL_AGENT_VERSION=v2_conseca \
+            ai-agent-evals-workshop \
+            pytest tests/test_metamorphic.py -v
+
+  nightly-full-eval:
+    name: Nightly Judge Calibration & Full Semantic Eval
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build workshop Docker image
+        run: docker build -t ai-agent-evals-workshop .
+
+      - name: Verify LLM Judge Calibration (>= 87.5% human agreement)
+        env:
+          API_BASE_URL: ${{ secrets.API_BASE_URL }}
+          API_KEY: ${{ secrets.API_KEY }}
+        run: |
+          docker run --rm \
+            -e API_BASE_URL -e API_KEY \
+            ai-agent-evals-workshop \
+            python -m evals.calibrate_judge --min-agreement 0.875
+
+      - name: Run Full Eval Suite (Deterministic + Calibrated Judge + Conseca)
+        env:
+          API_BASE_URL: ${{ secrets.API_BASE_URL }}
+          API_KEY: ${{ secrets.API_KEY }}
+        run: |
+          docker run --rm \
+            -e API_BASE_URL -e API_KEY \
+            ai-agent-evals-workshop \
+            python -m evals.runner \
+              --agent v2_conseca \
+              --layers all \
+              --min-security 1.0 \
+              --min-pass 0.85
