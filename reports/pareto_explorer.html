@@ -1,0 +1,602 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>3D Pareto Explorer</title>
+<style>
+  :root {
+    --bg: #0b1120;
+    --surface: #111827;
+    --border: #263248;
+    --border-strong: #374764;
+    --text: #f1f5f9;
+    --text-soft: #94a3b8;
+    --accent: #60a5fa;
+    --canvas-bg: #0f172a;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    font-family: var(--sans);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 14px;
+    line-height: 1.45;
+  }
+
+  .app {
+    max-width: 1440px;
+    height: 100vh;
+    margin: 0 auto;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+
+  .canvas-card {
+    flex: 1;
+    min-height: 400px;
+    display: flex;
+  }
+
+  .canvas-wrap {
+    position: relative;
+    flex: 1;
+    background: var(--canvas-bg);
+    user-select: none;
+    cursor: grab;
+  }
+  .canvas-wrap:active { cursor: grabbing; }
+
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+
+  .controls-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 20px;
+    padding: 14px 18px;
+  }
+
+  @media (max-width: 780px) {
+    .app { height: auto; }
+    .canvas-card { height: 520px; flex: none; }
+    .controls-grid { grid-template-columns: 1fr; gap: 14px; }
+  }
+
+  .control-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 13px;
+    margin-bottom: 6px;
+  }
+
+  .control-val {
+    font-family: var(--mono);
+    font-weight: 700;
+    color: var(--accent);
+  }
+
+  input[type="range"] {
+    width: 100%;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="card canvas-card">
+    <div class="canvas-wrap" id="canvasWrap">
+      <canvas id="plot"></canvas>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="controls-grid">
+      <div class="control-row">
+        <div class="control-head">
+          <span>SLA по задержке (P95 Latency ≤)</span>
+          <span class="control-val" id="valSla">2500 ms</span>
+        </div>
+        <input type="range" id="sliderSla" min="1200" max="4500" step="50" value="2500" />
+      </div>
+
+      <div class="control-row">
+        <div class="control-head">
+          <span>Минимальное качество (≥)</span>
+          <span class="control-val" id="valMinQ">60%</span>
+        </div>
+        <input type="range" id="sliderMinQ" min="35" max="82" step="1" value="60" />
+      </div>
+
+      <div class="control-row">
+        <div class="control-head">
+          <span>Макс. бюджет за 1k запросов (≤)</span>
+          <span class="control-val" id="valMaxCost">$2.50</span>
+        </div>
+        <input type="range" id="sliderMaxCost" min="0.50" max="8.50" step="0.10" value="2.50" />
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const MODELS = [
+  { id: "openai/gpt-4.1",                   short: "gpt-4.1",      pass3: 0.8000, p95: 4242.0, cost: 8.01 },
+  { id: "openai/gpt-4.1-mini",              short: "gpt-4.1-mini", pass3: 0.7000, p95: 2239.6, cost: 1.50 },
+  { id: "openai/gpt-4o-mini",               short: "gpt-4o-mini",  pass3: 0.6750, p95: 1468.7, cost: 0.56 },
+  { id: "mistralai/mistral-small-24b",      short: "mistral-24b",  pass3: 0.5000, p95: 2412.8, cost: 1.30 },
+  { id: "meta-llama/llama-3.1-8b-instruct", short: "llama-3.1-8b", pass3: 0.4250, p95: 2095.9, cost: 0.17 }
+];
+
+const BOUNDS = {
+  costMin: 0, costMax: 8.5,
+  latMin: 0, latMax: 4500,
+  qMin: 0.30, qMax: 0.90
+};
+
+const state = {
+  slaMs: 2500,
+  minQ: 0.60,
+  maxCost: 2.50,
+  yaw: -0.62,
+  pitch: 0.36,
+  dragging: false,
+  lastX: 0,
+  lastY: 0
+};
+
+const COLORS = {
+  bg: "#0f172a",
+  grid: "rgba(148,163,184,0.16)",
+  axis: "rgba(203,213,225,0.65)",
+  label: "#cbd5e1",
+  labelSoft: "#94a3b8",
+  pareto: "#22d3ee",
+  pass: "#4ade80",
+  warn: "#fbbf24",
+  fail: "#f87171",
+  utopia: "#fde047",
+  pillBg: "rgba(15,23,42,0.84)"
+};
+
+function computeAnalysis() {
+  const paretoSet = new Set();
+
+  for (const a of MODELS) {
+    let dominated = false;
+    for (const b of MODELS) {
+      if (a.id === b.id) continue;
+      const noWorse = b.pass3 >= a.pass3 && b.cost <= a.cost && b.p95 <= a.p95;
+      const strictlyBetter = b.pass3 > a.pass3 || b.cost < a.cost || b.p95 < a.p95;
+      if (noWorse && strictlyBetter) {
+        dominated = true;
+        break;
+      }
+    }
+    if (!dominated) paretoSet.add(a.id);
+  }
+
+  const feasiblePareto = MODELS.filter(m =>
+    paretoSet.has(m.id) &&
+    m.p95 <= state.slaMs &&
+    m.pass3 >= state.minQ &&
+    m.cost <= state.maxCost
+  );
+
+  let winner = null;
+  let bestDist = Infinity;
+  for (const m of feasiblePareto) {
+    const nx = (m.cost - BOUNDS.costMin) / (BOUNDS.costMax - BOUNDS.costMin);
+    const nz = (m.p95 - BOUNDS.latMin) / (BOUNDS.latMax - BOUNDS.latMin);
+    const ny = 1.0 - (m.pass3 - BOUNDS.qMin) / (BOUNDS.qMax - BOUNDS.qMin);
+    const d = Math.hypot(nx * 1.15, nz * 0.9, ny * 1.1);
+    if (d < bestDist) {
+      bestDist = d;
+      winner = m;
+    }
+  }
+
+  return { paretoSet, winner };
+}
+
+function toNorm(cost, q, lat) {
+  return {
+    x: ((cost - BOUNDS.costMin) / (BOUNDS.costMax - BOUNDS.costMin)) - 0.5,
+    y: ((q - BOUNDS.qMin) / (BOUNDS.qMax - BOUNDS.qMin)) - 0.5,
+    z: ((lat - BOUNDS.latMin) / (BOUNDS.latMax - BOUNDS.latMin)) - 0.5
+  };
+}
+
+function project3D(p, w, h) {
+  const cy = Math.cos(state.yaw), sy = Math.sin(state.yaw);
+  const cp = Math.cos(state.pitch), sp = Math.sin(state.pitch);
+
+  const x1 = p.x * cy - p.z * sy;
+  const z1 = p.x * sy + p.z * cy;
+  const y1 = p.y;
+
+  const y2 = y1 * cp - z1 * sp;
+  const z2 = y1 * sp + z1 * cp;
+  const x2 = x1;
+
+  const persp = 2.9 / (2.9 + z2 * 0.65);
+  const scale = Math.min(w, h) * 0.56;
+
+  return {
+    sx: w * 0.50 + x2 * scale * persp,
+    sy: h * 0.52 - y2 * scale * persp,
+    depth: z2
+  };
+}
+
+const canvas = document.getElementById("plot");
+const ctx = canvas.getContext("2d");
+
+function drawPoly(pts, fill, stroke, lineWidth = 1, dash = []) {
+  ctx.save();
+  ctx.beginPath();
+  pts.forEach((p, i) => i === 0 ? ctx.moveTo(p.sx, p.sy) : ctx.lineTo(p.sx, p.sy));
+  ctx.closePath();
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) {
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = lineWidth;
+    ctx.setLineDash(dash);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawLine(a, b, stroke, lineWidth = 1, dash = []) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(a.sx, a.sy);
+  ctx.lineTo(b.sx, b.sy);
+  ctx.strokeStyle = stroke;
+  ctx.lineWidth = lineWidth;
+  ctx.setLineDash(dash);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawAxis(a, b, center2D, ticks, title, fontFamily, C) {
+  const dx = b.sx - a.sx;
+  const dy = b.sy - a.sy;
+  const len = Math.hypot(dx, dy);
+  if (len < 12) return;
+
+  const tx = dx / len;
+  const ty = dy / len;
+
+  // Outward unit normal in 2D screen space (pointing away from cube center)
+  const mx = (a.sx + b.sx) * 0.5;
+  const my = (a.sy + b.sy) * 0.5;
+  let nx = -ty;
+  let ny = tx;
+  if (nx * (mx - center2D.sx) + ny * (my - center2D.sy) < 0) {
+    nx = -nx;
+    ny = -ny;
+  }
+
+  // 1. Bold axis shaft extending slightly past endpoint + filled arrowhead ON the axis
+  const tipExt = 18;
+  const tipX = b.sx + tx * tipExt;
+  const tipY = b.sy + ty * tipExt;
+  drawLine(a, { sx: tipX, sy: tipY }, "rgba(226, 232, 240, 0.92)", 2.2);
+
+  const headLen = 10;
+  const headHalfW = 4.5;
+  ctx.save();
+  ctx.fillStyle = "rgba(226, 232, 240, 0.95)";
+  ctx.beginPath();
+  ctx.moveTo(tipX + tx * 2, tipY + ty * 2);
+  ctx.lineTo(tipX - tx * headLen + (-ty) * headHalfW, tipY - ty * headLen + tx * headHalfW);
+  ctx.lineTo(tipX - tx * headLen - (-ty) * headHalfW, tipY - ty * headLen - tx * headHalfW);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+
+  // 2. Tick notches directly on the axis + tick labels nudged outward along normal
+  ctx.save();
+  ctx.font = "11px " + fontFamily;
+  ctx.fillStyle = C.labelSoft;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  for (const tk of ticks) {
+    const p = tk.pt;
+    drawLine(p, { sx: p.sx + nx * 6, sy: p.sy + ny * 6 }, "rgba(226, 232, 240, 0.75)", 1.3);
+    ctx.fillText(tk.label, p.sx + nx * 21, p.sy + ny * 21);
+  }
+  ctx.restore();
+
+  // 3. Axis title rotated strictly along the projected axis (never upside-down)
+  let angle = Math.atan2(ty, tx);
+  if (angle > Math.PI / 2 || angle < -Math.PI / 2) {
+    angle += Math.PI;
+  }
+  const titleOffset = 40;
+  ctx.save();
+  ctx.translate(mx + nx * titleOffset, my + ny * titleOffset);
+  ctx.rotate(angle);
+  ctx.font = "700 12px " + fontFamily;
+  ctx.fillStyle = C.label;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(title, 0, 0);
+  ctx.restore();
+}
+
+function draw() {
+  const rect = canvas.parentElement.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  if (canvas.width !== Math.round(rect.width * dpr) || canvas.height !== Math.round(rect.height * dpr)) {
+    canvas.width = Math.round(rect.width * dpr);
+    canvas.height = Math.round(rect.height * dpr);
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const w = rect.width, h = rect.height;
+  const C = COLORS;
+  const fontFamily = getComputedStyle(document.body).fontFamily;
+  const analysis = computeAnalysis();
+
+  ctx.fillStyle = C.bg;
+  ctx.fillRect(0, 0, w, h);
+
+  const P = (c, q, l) => project3D(toNorm(c, q, l), w, h);
+
+  // 1. Cube wireframe & grid
+  const xTicks = [0, 2, 4, 6, 8];
+  const yTicks = [0.40, 0.50, 0.60, 0.70, 0.80, 0.90];
+  const zTicks = [0, 1000, 2000, 3000, 4000];
+
+  for (const x of xTicks) drawLine(P(x, BOUNDS.qMin, 0), P(x, BOUNDS.qMin, BOUNDS.latMax), C.grid);
+  for (const z of zTicks) drawLine(P(0, BOUNDS.qMin, z), P(BOUNDS.costMax, BOUNDS.qMin, z), C.grid);
+
+  for (const x of xTicks) drawLine(P(x, BOUNDS.qMin, BOUNDS.latMax), P(x, BOUNDS.qMax, BOUNDS.latMax), C.grid);
+  for (const y of yTicks) drawLine(P(0, y, BOUNDS.latMax), P(BOUNDS.costMax, y, BOUNDS.latMax), C.grid);
+
+  for (const z of zTicks) drawLine(P(0, BOUNDS.qMin, z), P(0, BOUNDS.qMax, z), C.grid);
+  for (const y of yTicks) drawLine(P(0, y, 0), P(0, y, BOUNDS.latMax), C.grid);
+
+  const corners = [
+    [0, BOUNDS.qMin, 0], [BOUNDS.costMax, BOUNDS.qMin, 0],
+    [BOUNDS.costMax, BOUNDS.qMin, BOUNDS.latMax], [0, BOUNDS.qMin, BOUNDS.latMax],
+    [0, BOUNDS.qMax, 0], [BOUNDS.costMax, BOUNDS.qMax, 0],
+    [BOUNDS.costMax, BOUNDS.qMax, BOUNDS.latMax], [0, BOUNDS.qMax, BOUNDS.latMax]
+  ].map(c => P(c[0], c[1], c[2]));
+  const edges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
+  edges.forEach(([i, j]) => drawLine(corners[i], corners[j], "rgba(148, 163, 184, 0.28)", 1));
+
+  // 2. Highlighted "Good" cuboid volume (models passing ALL 3 criteria)
+  const goodVerts = [
+    P(0, state.minQ, 0),
+    P(state.maxCost, state.minQ, 0),
+    P(state.maxCost, state.minQ, state.slaMs),
+    P(0, state.minQ, state.slaMs),
+    P(0, BOUNDS.qMax, 0),
+    P(state.maxCost, BOUNDS.qMax, 0),
+    P(state.maxCost, BOUNDS.qMax, state.slaMs),
+    P(0, BOUNDS.qMax, state.slaMs)
+  ];
+  const goodFaces = [
+    { idx: [0, 1, 2, 3], alpha: 0.16 }, // bottom (minQ)
+    { idx: [4, 5, 6, 7], alpha: 0.10 }, // top (qMax)
+    { idx: [0, 1, 5, 4], alpha: 0.11 }, // front (lat=0)
+    { idx: [2, 3, 7, 6], alpha: 0.15 }, // back (lat=slaMs)
+    { idx: [0, 3, 7, 4], alpha: 0.11 }, // left (cost=0)
+    { idx: [1, 2, 6, 5], alpha: 0.15 }  // right (cost=maxCost)
+  ].map(f => ({
+    pts: f.idx.map(i => goodVerts[i]),
+    alpha: f.alpha,
+    depth: f.idx.reduce((s, i) => s + goodVerts[i].depth, 0) / 4
+  })).sort((a, b) => b.depth - a.depth);
+
+  for (const face of goodFaces) {
+    drawPoly(face.pts, `rgba(34, 197, 94, ${face.alpha})`, null);
+  }
+  edges.forEach(([i, j]) => drawLine(goodVerts[i], goodVerts[j], "rgba(74, 222, 128, 0.88)", 1.8));
+
+  // 3. Axes with arrowheads, tick notches, and aligned labels directly ON the axes
+  const center2D = P(BOUNDS.costMax * 0.5, (BOUNDS.qMin + BOUNDS.qMax) * 0.5, BOUNDS.latMax * 0.5);
+
+  drawAxis(
+    P(0, BOUNDS.qMin, 0),
+    P(BOUNDS.costMax, BOUNDS.qMin, 0),
+    center2D,
+    xTicks.map(x => ({ pt: P(x, BOUNDS.qMin, 0), label: `$${x}` })),
+    "Цена / 1k ($)",
+    fontFamily,
+    C
+  );
+
+  drawAxis(
+    P(0, BOUNDS.qMin, 0),
+    P(0, BOUNDS.qMax, 0),
+    center2D,
+    yTicks.map(y => ({ pt: P(0, y, 0), label: `${Math.round(y * 100)}%` })),
+    "Надёжность pass³",
+    fontFamily,
+    C
+  );
+
+  drawAxis(
+    P(BOUNDS.costMax, BOUNDS.qMin, 0),
+    P(BOUNDS.costMax, BOUNDS.qMin, BOUNDS.latMax),
+    center2D,
+    zTicks.map(z => ({ pt: P(BOUNDS.costMax, BOUNDS.qMin, z), label: `${z}ms` })),
+    "P95 Latency (ms)",
+    fontFamily,
+    C
+  );
+
+  // 4. Utopia Star anchored at (0, qMax, 0)
+  const utopia = P(0, BOUNDS.qMax, 0);
+  ctx.save();
+  ctx.fillStyle = C.label;
+  ctx.font = "700 14px " + fontFamily;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText("★", utopia.sx, utopia.sy);
+  const uText = "Идеал ($0, 0ms, 100%)";
+  ctx.font = "600 11.5px " + fontFamily;
+  const uW = ctx.measureText(uText).width + 10;
+  ctx.fillStyle = C.pillBg;
+  ctx.beginPath();
+  ctx.roundRect(utopia.sx + 10, utopia.sy - 10, uW, 20, 5);
+  ctx.fill();
+  ctx.fillStyle = C.labelSoft;
+  ctx.textAlign = "left";
+  ctx.fillText(uText, utopia.sx + 15, utopia.sy);
+  ctx.restore();
+
+  // 5. Model Points (sorted back-to-front by depth)
+  const items = MODELS.map(m => ({
+    m,
+    pt: P(m.cost, m.pass3, m.p95),
+    floorPt: P(m.cost, BOUNDS.qMin, m.p95)
+  })).sort((a, b) => b.pt.depth - a.pt.depth);
+
+  for (const { m, pt, floorPt } of items) {
+    const isPareto = analysis.paretoSet.has(m.id);
+    const isWinner = analysis.winner?.id === m.id;
+    const isFeasible = m.p95 <= state.slaMs && m.pass3 >= state.minQ && m.cost <= state.maxCost;
+
+    // Color ONLY if inside the "Good" cuboid; strictly gray outside
+    let dotColor = "#64748b";
+    let textColor = "#94a3b8";
+    let borderColor = "rgba(148, 163, 184, 0.22)";
+    let dropColor = "rgba(148, 163, 184, 0.16)";
+
+    if (isFeasible) {
+      if (isWinner) {
+        dotColor = C.pass;
+        textColor = C.pass;
+        borderColor = C.pass;
+        dropColor = "rgba(74, 222, 128, 0.40)";
+      } else if (isPareto) {
+        dotColor = C.pareto;
+        textColor = C.pareto;
+        borderColor = C.pareto;
+        dropColor = "rgba(34, 211, 238, 0.35)";
+      } else {
+        dotColor = C.warn;
+        textColor = C.warn;
+        borderColor = C.warn;
+        dropColor = "rgba(251, 191, 36, 0.35)";
+      }
+    }
+
+    // Drop line to floor (depth cue in 3D)
+    drawLine(pt, floorPt, dropColor, 1, [3, 3]);
+    ctx.beginPath();
+    ctx.arc(floorPt.sx, floorPt.sy, 2.5, 0, Math.PI * 2);
+    ctx.fillStyle = dropColor;
+    ctx.fill();
+
+    // Soft halo for models inside the Good zone
+    const r = isWinner ? 9.5 : (isFeasible ? 8 : 6);
+    if (isFeasible) {
+      ctx.beginPath();
+      ctx.arc(pt.sx, pt.sy, r + 6, 0, Math.PI * 2);
+      ctx.fillStyle = isWinner
+        ? "rgba(74, 222, 128, 0.26)"
+        : (isPareto ? "rgba(34, 211, 238, 0.20)" : "rgba(251, 191, 36, 0.20)");
+      ctx.fill();
+    }
+
+    // Main circle
+    ctx.beginPath();
+    ctx.arc(pt.sx, pt.sy, r, 0, Math.PI * 2);
+    ctx.fillStyle = dotColor;
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = C.bg;
+    ctx.stroke();
+
+    // Label pill — model name only
+    const tag = m.short;
+    ctx.font = (isFeasible ? "700 " : "500 ") + "12px " + fontFamily;
+    const boxW = ctx.measureText(tag).width + 12;
+    const boxH = 22;
+
+    let ox = 12, oy = -11;
+    if (m.short === "gpt-4.1") { ox = -boxW - 10; oy = -11; }
+    if (m.short === "mistral-24b") { ox = 12; oy = 4; }
+
+    ctx.fillStyle = C.pillBg;
+    ctx.strokeStyle = borderColor;
+    ctx.lineWidth = isWinner ? 1.5 : 1;
+    ctx.beginPath();
+    ctx.roundRect(pt.sx + ox, pt.sy + oy, boxW, boxH, 6);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = textColor;
+    ctx.fillText(tag, pt.sx + ox + 6, pt.sy + oy + 15);
+  }
+}
+
+// Mouse drag rotation
+const wrap = document.getElementById("canvasWrap");
+
+wrap.addEventListener("mousedown", e => {
+  state.dragging = true;
+  state.lastX = e.clientX;
+  state.lastY = e.clientY;
+});
+
+window.addEventListener("mouseup", () => { state.dragging = false; });
+
+window.addEventListener("mousemove", e => {
+  if (!state.dragging) return;
+  const dx = e.clientX - state.lastX;
+  const dy = e.clientY - state.lastY;
+  state.lastX = e.clientX;
+  state.lastY = e.clientY;
+  state.yaw += dx * 0.008;
+  state.pitch = Math.max(-1.3, Math.min(1.5, state.pitch + dy * 0.008));
+  draw();
+});
+
+// Sliders
+const sliderSla = document.getElementById("sliderSla");
+const sliderMinQ = document.getElementById("sliderMinQ");
+const sliderMaxCost = document.getElementById("sliderMaxCost");
+
+function syncSliders() {
+  state.slaMs = Number(sliderSla.value);
+  state.minQ = Number(sliderMinQ.value) / 100;
+  state.maxCost = Number(sliderMaxCost.value);
+  document.getElementById("valSla").textContent = `${state.slaMs} ms`;
+  document.getElementById("valMinQ").textContent = `${Math.round(state.minQ * 100)}%`;
+  document.getElementById("valMaxCost").textContent = `$${state.maxCost.toFixed(2)}`;
+  draw();
+}
+
+[sliderSla, sliderMinQ, sliderMaxCost].forEach(s => s.addEventListener("input", syncSliders));
+window.addEventListener("resize", draw);
+
+draw();
+</script>
+</body>
+</html>

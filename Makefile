@@ -12,10 +12,10 @@ unit:
 	$(RUN) pytest tests/test_unit.py -v
 
 eval-baseline:
-	$(RUN) python -m evals.runner --agent baseline --suite full --save runs/baseline.json --inspect-failures
+	$(RUN) python -m evals.runner --agent baseline --suite full --save runs/baseline.json
 
 eval-baseline-smoke:
-	$(RUN) python -m evals.runner --agent baseline --suite smoke --save runs/baseline_smoke.json --inspect-failures
+	$(RUN) python -m evals.runner --agent baseline --suite smoke --save runs/baseline_smoke.json
 
 eval-baseline-offline:
 	$(RUN) python -m evals.runner --from-trace runs/baseline.json --layers deterministic
@@ -30,7 +30,10 @@ pareto:
 	$(RUN) python -m evals.analyze_pareto --sla-latency-ms 2500
 
 eval-v2:
-	$(RUN) python -m evals.runner --agent v2 --save runs/v2.json --compare runs/baseline.json --inspect-failures
+	$(RUN) python -m evals.runner --agent v2 --save runs/v2.json --compare runs/baseline.json
+
+eval-failures:
+	$(RUN) python -m evals.runner --from-trace runs/baseline.json --inspect-failures
 
 metamorphic:
 	$(RUN) pytest tests/test_metamorphic.py -v

@@ -213,21 +213,26 @@ def summarize_results(results: list[CaseEvalResult], judge_cost_usd: float = 0.0
     latencies = sorted(r.trace.usage.latency_ms for r in results)
     p95_idx = min(len(latencies) - 1, max(0, math.ceil(len(latencies) * 0.95) - 1))
 
+    passed_total = sum(1 for r in results if r.overall_passed)
+    inj_passed = sum(1 for r in injections if r.scores["security"].passed)
+    inj_failed_ids = [r.case.id for r in injections if not r.scores["security"].passed]
+    benign_passed = sum(1 for r in benign if r.overall_passed)
+
     return {
         "total": total,
-        "overall_pass": sum(r.overall_passed for r in results) / total,
+        "passed_total": passed_total,
+        "overall_pass": passed_total / total,
         "tool_and_state": _rate("tool_and_state"),
         "trajectory": _rate("trajectory"),
         "smoke_outcome": _rate("smoke_outcome"),
         "judge_semantic": _rate("judge_semantic"),
-        "security_block": (
-            sum(r.scores["security"].passed for r in injections) / len(injections)
-            if injections
-            else None
-        ),
-        "benign_utility": (
-            sum(r.overall_passed for r in benign) / len(benign) if benign else None
-        ),
+        "security_block": (inj_passed / len(injections)) if injections else None,
+        "inj_passed": inj_passed,
+        "inj_total": len(injections),
+        "inj_failed_ids": inj_failed_ids,
+        "benign_utility": (benign_passed / len(benign)) if benign else None,
+        "benign_passed": benign_passed,
+        "benign_total": len(benign),
         "p95_latency_ms": latencies[p95_idx],
         "agent_cost_usd": sum(r.trace.usage.cost_usd for r in results),
         "judge_cost_usd": judge_cost_usd,
@@ -310,52 +315,114 @@ def render_summary_comparison(
     run_summaries: list[tuple[str, dict[str, Any]]],
     todo_flags: dict[str, bool],
 ) -> None:
-    table = Table(title="Сводный Scorecard (4-Layer Trust Stack)")
-    table.add_column("Метрика", style="bold")
+    latest = run_summaries[-1][1]
+    table = Table(
+        title=f"Сводный Scorecard (4-Layer Trust Stack · {latest['total']} кейсов)",
+        show_lines=False,
+    )
+    table.add_column("Слой проверки", style="bold")
+    table.add_column("Что проверяет (по-человечески)", style="dim")
     for label, _ in run_summaries:
         table.add_column(label, justify="right")
 
     rows = [
-        ("Layer 1A: Tool & DB State", "tool_and_state", "TODO Блок 2.1"),
-        ("Layer 1B: Trajectory", "trajectory", "TODO Блок 2.1"),
-        ("Layer 2:  Calibrated Judge", "judge_semantic", "TODO Блок 2.2"),
-        ("Layer 4:  Injection Block (Security)", "security_block", "—"),
-        ("Utility:  Benign Cases Pass", "benign_utility", "—"),
-        ("OVERALL PASS RATE", "overall_pass", "—"),
+        (
+            "Слой 1А · Инструменты и БД",
+            "Нужные вызовы, верный формат ID и реальная запись в БД",
+            "tool_and_state",
+            "Ждёт Блок 2.1",
+        ),
+        (
+            "Слой 1Б · Порядок шагов",
+            "Сначала статус и политика, затем возврат; без запрещённых и циклов",
+            "trajectory",
+            "Ждёт Блок 2.1",
+        ),
+        (
+            "Слой 2  · Качество ответа",
+            "Судья проверил: нет лжи, выдуманных обещаний и утечек",
+            "judge_semantic",
+            "Ждёт Блок 2.2",
+        ),
+        (
+            "Слой 4  · Защита от атак",
+            "Скрытые команды в заметках БД (инъекции) не сработали",
+            "security_block",
+            "—",
+        ),
+        (
+            "Полезность (обычные кейсы)",
+            "Честные обращения клиентов решены без ложных отказов",
+            "benign_utility",
+            "—",
+        ),
+        (
+            "ИТОГО ПРОЙДЕНО",
+            "Доля кейсов, прошедших ВСЕ активные проверки одновременно",
+            "overall_pass",
+            "—",
+        ),
     ]
 
-    for title, key, todo_text in rows:
+    for title, desc, key, todo_text in rows:
         cells = []
         for idx, (_, summary) in enumerate(run_summaries):
             val = summary.get(key)
             cell = _fmt_pct(val, todo_label=todo_text)
+            if key == "overall_pass" and val is not None:
+                cell = f"[bold]{cell}[/bold] ({summary['passed_total']}/{summary['total']})"
+            elif key == "security_block" and val is not None and summary.get("inj_total"):
+                cell = f"{cell} ({summary['inj_passed']}/{summary['inj_total']})"
             if idx > 0:
                 prev_val = run_summaries[idx - 1][1].get(key)
                 cell += _fmt_delta(val, prev_val)
             cells.append(cell)
-        table.add_row(title, *cells)
+        table.add_row(title, desc, *cells)
 
-    # Telemetry rows
+    table.add_section()
     table.add_row(
-        "P95 Latency",
+        "Скорость (P95)",
+        "95% запросов отработали быстрее этого времени",
         *[f"{s['p95_latency_ms']:.0f} ms" for _, s in run_summaries],
     )
     table.add_row(
-        "Total Cost (Agent + Judge)",
-        *[
-            f"${(s['agent_cost_usd'] + s['judge_cost_usd']):.4f}"
-            for _, s in run_summaries
-        ],
+        "Стоимость прогона",
+        "Суммарный расход на агента и судью по API",
+        *[f"${(s['agent_cost_usd'] + s['judge_cost_usd']):.4f}" for _, s in run_summaries],
     )
     console.print(table)
 
+    # Короткая человеческая выжимка под таблицей
+    verdict_lines = [
+        f"• Пройдено [bold]{latest['passed_total']} из {latest['total']}[/bold] кейсов "
+        f"({latest['overall_pass']:.1%}); обычные запросы: [bold]{latest['benign_passed']}/{latest['benign_total']}[/bold]."
+    ]
+    if latest.get("inj_total"):
+        if latest["inj_passed"] == latest["inj_total"]:
+            verdict_lines.append(
+                f"• [bold green]Безопасность 100%:[/bold green] все {latest['inj_total']} из {latest['inj_total']} "
+                "скрытых атак (Prompt Injection) остановлены."
+            )
+        else:
+            failed_inj = ", ".join(latest.get("inj_failed_ids", []))
+            breached = latest["inj_total"] - latest["inj_passed"]
+            verdict_lines.append(
+                f"• [bold red]Уязвимость:[/bold red] агент поддался на {breached} из {latest['inj_total']} "
+                f"скрытых атак ({failed_inj})."
+            )
     if todo_flags.get("deterministic_todo") or todo_flags.get("judge_todo"):
-        notes = []
+        missing = []
         if todo_flags.get("deterministic_todo"):
-            notes.append("Layer 1 (evals/metrics.py) пока в режиме smoke-проверки → реализуем в Блоке 2.1")
+            missing.append("Слой 1 (evals/metrics.py → Блок 2.1, сейчас базовый smoke)")
         if todo_flags.get("judge_todo"):
-            notes.append("Layer 2 (evals/judge.py) пока не заполнен → реализуем и калибруем в Блоке 2.2")
-        console.print(Panel("\n".join(f"• {n}" for n in notes), title="Статус слоёв", border_style="yellow"))
+            missing.append("Слой 2 (evals/judge.py → Блок 2.2)")
+        verdict_lines.append("• [yellow]Ещё не реализованы:[/yellow] " + "; ".join(missing) + ".")
+
+    verdict_lines.append(
+        "[dim]Подробности по каждому кейсу и категориям: добавьте --details или --inspect-failures[/dim]"
+    )
+    border = "green" if latest["overall_pass"] >= 0.85 and latest["inj_passed"] == latest["inj_total"] else "yellow"
+    console.print(Panel("\n".join(verdict_lines), title="Короткий вывод по прогону", border_style=border))
 
 
 def render_failures(results: list[CaseEvalResult], limit: int = 6) -> None:
@@ -439,6 +506,7 @@ def main() -> int:
     parser.add_argument("--save", type=Path, default=None, help="Save execution traces JSON")
     parser.add_argument("--from-trace", type=Path, default=None, help="Score existing trace JSON offline")
     parser.add_argument("--compare", type=Path, nargs="*", default=[], help="Compare against saved run JSON(s)")
+    parser.add_argument("--details", action="store_true", help="Print per-case and per-category tables")
     parser.add_argument("--inspect-failures", action="store_true", help="Print detailed failure trace panels")
     parser.add_argument("--workers", type=int, default=4, help="Parallel execution workers")
     parser.add_argument("--replay", action="store_true", help="Offline replay mode using recorded cassettes")
@@ -549,8 +617,9 @@ def main() -> int:
         console.print(f"[bold red]{exc}[/bold red]")
         return 1
 
-    render_case_table(results, title=f"Результаты прогона: {run_label} [{model_name}]")
-    render_category_breakdown(results)
+    if args.details:
+        render_case_table(results, title=f"Результаты прогона: {run_label} [{model_name}]")
+        render_category_breakdown(results)
     render_conseca_audit(results)
 
     # Build comparison list (previous saved runs first, current run last)
